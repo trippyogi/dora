@@ -1595,7 +1595,18 @@ async fn start_inner(
                                             type_rules: Vec::new(),
                                             env: None,
                                         };
-                                        match tmp_desc.resolve_aliases_and_set_defaults() {
+                                        // Resolve against the running dataflow's
+                                        // topology (not the single-node descriptor
+                                        // alone) so that an input referencing an
+                                        // existing single-`operator:` producer gets
+                                        // the same `op/output` prefixing that
+                                        // whole-descriptor resolution applies —
+                                        // otherwise the added node subscribes to an
+                                        // unqualified output name nobody publishes and
+                                        // silently receives no data (#2877).
+                                        match tmp_desc.resolve_aliases_and_set_defaults_in_topology(
+                                            &dataflow.descriptor,
+                                        ) {
                                             Ok(mut resolved_map) => {
                                                 let (node_id, resolved_node) =
                                                     resolved_map.pop_first().ok_or_else(|| {
