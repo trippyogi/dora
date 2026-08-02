@@ -1016,11 +1016,13 @@ mod real_dataflow {
     use dora_message::{
         cli_to_coordinator::ControlRequest, coordinator_to_cli::ControlRequestReply,
     };
+    use redb::{Database, TableDefinition};
     use std::net::SocketAddr;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::Once;
     use std::time::Duration;
+    use tempfile::tempdir;
     use uuid::Uuid;
 
     static BUILD: Once = Once::new();
@@ -1063,6 +1065,104 @@ mod real_dataflow {
                 .expect("failed to build");
             assert!(status.success());
         });
+    }
+
+    fn write_legacy_coordinator_redb(home: &Path) {
+        let path = home.join(".dora").join("coordinator.redb");
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create .dora dir");
+        let db = Database::create(&path).expect("create redb file");
+        let txn = db.begin_write().expect("begin redb write");
+        {
+            let mut meta: redb::Table<'_, &str, u32> = txn
+                .open_table(TableDefinition::new("meta"))
+                .expect("open meta table");
+            meta.insert("schema_version", 2u32)
+                .expect("write legacy schema version");
+        }
+        txn.commit().expect("commit redb fixture");
+    }
+
+    fn allocate_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    fn run_dora_with_home(
+        dora: &str,
+        home: &Path,
+        port: u16,
+        args: &[&str],
+    ) -> (std::process::ExitStatus, String, String) {
+        // Redirect to files instead of pipes. On Windows, `Command::output()`
+        // waits for pipe EOF; a detached coordinator/daemon can inherit the
+        // write ends and keep `.output()` blocked forever after `dora up`
+        // itself has exited.
+        let stdout_path = home.join(format!("dora-{}-stdout.txt", args.join("-")));
+        let stderr_path = home.join(format!("dora-{}-stderr.txt", args.join("-")));
+        let stdout_file = std::fs::File::create(&stdout_path).expect("create stdout capture");
+        let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr capture");
+        let status = Command::new(dora)
+            .args(args)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("DORA_COORDINATOR_PORT", port.to_string())
+            .stdout(stdout_file)
+            .stderr(stderr_file)
+            .status()
+            .expect("failed to spawn dora");
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        (status, stdout, stderr)
+    }
+
+    #[test]
+    fn e2e_up_auto_recreates_incompatible_coordinator_store() {
+        ensure_built();
+        let dora = dora_bin();
+        let home = tempdir().expect("temp home");
+        write_legacy_coordinator_redb(home.path());
+        let port = allocate_port();
+
+        let (status, stdout, stderr) = run_dora_with_home(&dora, home.path(), port, &["up"]);
+        let _ = run_dora_with_home(&dora, home.path(), port, &["down"]);
+        assert!(
+            status.success(),
+            "dora up should auto-recreate a legacy redb file; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("schema is incompatible") || stderr.contains("recreating"),
+            "expected a recreate warning on stderr, got stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let store = home.path().join(".dora").join("coordinator.redb");
+        assert!(
+            store.exists(),
+            "recreated coordinator store should exist at {}",
+            store.display()
+        );
+    }
+
+    #[test]
+    fn e2e_up_recreate_store_flag_clears_legacy_redb() {
+        ensure_built();
+        let dora = dora_bin();
+        let home = tempdir().expect("temp home");
+        write_legacy_coordinator_redb(home.path());
+        let port = allocate_port();
+
+        let (status, stdout, stderr) =
+            run_dora_with_home(&dora, home.path(), port, &["up", "--recreate-store"]);
+        let _ = run_dora_with_home(&dora, home.path(), port, &["down"]);
+        assert!(
+            status.success(),
+            "dora up --recreate-store should succeed; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("removing coordinator store") || stdout.contains("--recreate-store"),
+            "expected recreate announcement on stdout, got stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     fn cleanup(dora: &str) {

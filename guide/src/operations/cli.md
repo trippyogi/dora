@@ -317,9 +317,17 @@ Start coordinator and daemon in local mode.
 
 ```
 dora up
+dora up --recreate-store
 ```
 
 Spawns `dora coordinator` and `dora daemon` as background processes. Waits for both to be ready before returning. Idempotent: if already running, does nothing.
+
+| Flag | Description |
+|------|-------------|
+| `--auth` | Enable token authentication for the coordinator |
+| `--recreate-store` | Delete `~/.dora/coordinator.redb` before starting (clears persisted coordinator state) |
+
+If `~/.dora/coordinator.redb` has an incompatible schema (for example after upgrading dora), `dora up` surfaces the coordinator error and automatically recreates the store once with a warning. Use `--recreate-store` to force that cleanup explicitly.
 
 #### `dora down` (alias: `dora destroy`)
 

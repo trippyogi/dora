@@ -10,6 +10,7 @@ use eyre::{Context, ContextCompat, bail};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::{fs, net::SocketAddr, path::Path, process::Command, time::Duration};
+use uuid::Uuid;
 
 #[derive(Debug, clap::Args)]
 /// Spawn coordinator and daemon in local mode (with default config)
@@ -24,12 +25,17 @@ pub struct Up {
     /// this token to connect.
     #[clap(long)]
     auth: bool,
+    /// Delete the default coordinator store (`~/.dora/coordinator.redb`) before
+    /// starting. Use this after a dora upgrade when the on-disk schema is
+    /// incompatible, or to clear persisted coordinator state.
+    #[clap(long)]
+    recreate_store: bool,
 }
 
 impl Executable for Up {
     fn execute(self) -> eyre::Result<()> {
         default_tracing()?;
-        up(self.config.as_deref(), self.auth)
+        up(self.config.as_deref(), self.auth, self.recreate_store)
     }
 }
 
@@ -37,7 +43,7 @@ impl Executable for Up {
 #[serde(deny_unknown_fields)]
 struct UpConfig {}
 
-pub(crate) fn up(config_path: Option<&Path>, auth: bool) -> eyre::Result<()> {
+pub(crate) fn up(config_path: Option<&Path>, auth: bool, recreate_store: bool) -> eyre::Result<()> {
     let UpConfig {} = parse_dora_config(config_path)?;
     let addr: std::net::IpAddr = std::env::var("DORA_COORDINATOR_ADDR")
         .ok()
@@ -54,15 +60,27 @@ pub(crate) fn up(config_path: Option<&Path>, auth: bool) -> eyre::Result<()> {
             session
         }
         Err(_) => {
-            start_coordinator(auth).wrap_err("failed to start dora-coordinator")?;
+            if recreate_store {
+                remove_default_coordinator_store(/* announce */ true)?;
+            }
 
-            connect_with_retry(coordinator_addr, Duration::from_secs(10)).map_err(|err| {
-                eyre::eyre!(
-                    "timed out waiting for coordinator to start at {coordinator_addr}: {err}\n\n  \
-                     hint: is port {port} already in use? Check with `dora status`\n  \
-                     or stop the existing coordinator with `dora down`"
-                )
-            })?
+            match start_and_wait_for_coordinator(coordinator_addr, port, auth) {
+                Ok(session) => session,
+                Err(err)
+                    if !recreate_store
+                        && error_indicates_redb_schema_mismatch(&format!("{err:#}")) =>
+                {
+                    // Schema-mismatched stores are unreadable; recreate once so
+                    // upgrades across a schema bump do not require a manual flag.
+                    eprintln!(
+                        "warning: coordinator store schema is incompatible; recreating \
+                         `~/.dora/coordinator.redb` (persisted coordinator state will be lost)"
+                    );
+                    remove_default_coordinator_store(/* announce */ false)?;
+                    start_and_wait_for_coordinator(coordinator_addr, port, auth)?
+                }
+                Err(err) => return Err(err),
+            }
         }
     };
 
@@ -146,9 +164,15 @@ pub(crate) fn dora_executable_path() -> eyre::Result<std::ffi::OsString> {
 /// - null stdio prevents broken-pipe crashes when the parent's terminal closes
 /// - new process group prevents terminal signals (SIGHUP/SIGINT) from propagating
 pub(crate) fn detach_process(cmd: &mut Command) {
+    detach_process_with_stderr(cmd, Stdio::null());
+}
+
+/// Like [`detach_process`], but redirects stderr to the given destination
+/// (e.g. a capture file used while waiting for startup).
+fn detach_process_with_stderr(cmd: &mut Command, stderr: impl Into<Stdio>) {
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
+    cmd.stderr(stderr);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -156,7 +180,123 @@ pub(crate) fn detach_process(cmd: &mut Command) {
     }
 }
 
-fn start_coordinator(auth: bool) -> eyre::Result<()> {
+struct CoordinatorStartup {
+    stderr_path: PathBuf,
+    child: std::process::Child,
+}
+
+fn start_and_wait_for_coordinator(
+    coordinator_addr: SocketAddr,
+    port: u16,
+    auth: bool,
+) -> eyre::Result<crate::ws_client::WsSession> {
+    let startup = start_coordinator(auth).wrap_err("failed to start dora-coordinator")?;
+    wait_for_coordinator_start(coordinator_addr, port, startup)
+}
+
+fn wait_for_coordinator_start(
+    coordinator_addr: SocketAddr,
+    port: u16,
+    mut startup: CoordinatorStartup,
+) -> eyre::Result<crate::ws_client::WsSession> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = startup
+            .child
+            .try_wait()
+            .wrap_err("failed to poll coordinator")?
+        {
+            let stderr = captured_stderr(&startup.stderr_path);
+            let _ = fs::remove_file(&startup.stderr_path);
+            let mut msg = format!("coordinator exited before it became ready: {status}");
+            if !stderr.is_empty() {
+                msg.push('\n');
+                msg.push_str(&stderr);
+            }
+            if error_indicates_redb_schema_mismatch(&msg) {
+                msg.push_str(
+                    "\n\n  hint: run `dora up --recreate-store` to delete the incompatible \
+                     store and create a fresh one",
+                );
+            }
+            eyre::bail!("{msg}");
+        }
+        match connect_to_coordinator(coordinator_addr) {
+            Ok(session) => {
+                let _ = fs::remove_file(&startup.stderr_path);
+                return Ok(session);
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let stderr = captured_stderr(&startup.stderr_path);
+                let _ = fs::remove_file(&startup.stderr_path);
+                let mut msg = format!(
+                    "timed out waiting for coordinator to start at {coordinator_addr}: {err}"
+                );
+                if !stderr.is_empty() {
+                    msg.push_str("\n\n  coordinator stderr:\n");
+                    msg.push_str(&stderr);
+                }
+                if error_indicates_redb_schema_mismatch(&msg) {
+                    msg.push_str(
+                        "\n\n  hint: run `dora up --recreate-store` to delete the incompatible \
+                         store and create a fresh one",
+                    );
+                } else {
+                    msg.push_str(&format!(
+                        "\n\n  hint: is port {port} already in use? Check with `dora status`\n  \
+                         or stop the existing coordinator with `dora down`"
+                    ));
+                }
+                eyre::bail!("{msg}");
+            }
+        }
+    }
+}
+
+fn captured_stderr(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn error_indicates_redb_schema_mismatch(message: &str) -> bool {
+    message.contains("redb schema version mismatch")
+}
+
+fn remove_default_coordinator_store(announce: bool) -> eyre::Result<()> {
+    #[cfg(feature = "redb-backend")]
+    {
+        let path = super::coordinator::default_redb_path()?;
+        if path.exists() {
+            if announce {
+                println!(
+                    "removing coordinator store at `{}` (--recreate-store)",
+                    path.display()
+                );
+            }
+            fs::remove_file(&path).with_context(|| {
+                format!("failed to remove coordinator store at `{}`", path.display())
+            })?;
+        } else if announce {
+            println!(
+                "no coordinator store at `{}`; nothing to recreate",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "redb-backend"))]
+    {
+        let _ = announce;
+        eyre::bail!("--recreate-store requires the `redb-backend` feature")
+    }
+}
+
+fn start_coordinator(auth: bool) -> eyre::Result<CoordinatorStartup> {
     let path = dora_executable_path()?;
     let mut cmd = Command::new(path);
     cmd.arg("coordinator");
@@ -164,15 +304,19 @@ fn start_coordinator(auth: bool) -> eyre::Result<()> {
     if auth {
         cmd.arg("--auth");
     }
-    detach_process(&mut cmd);
-    cmd.spawn().wrap_err(
+    let stderr_path =
+        std::env::temp_dir().join(format!("dora-coordinator-{}.stderr", Uuid::new_v4()));
+    let stderr_file =
+        fs::File::create(&stderr_path).wrap_err("failed to create coordinator stderr capture")?;
+    detach_process_with_stderr(&mut cmd, stderr_file);
+    let child = cmd.spawn().wrap_err(
         "failed to run `dora coordinator`\n\n  \
          hint: ensure the `dora` binary is in your PATH",
     )?;
 
     println!("started dora coordinator");
 
-    Ok(())
+    Ok(CoordinatorStartup { stderr_path, child })
 }
 
 fn start_daemon() -> eyre::Result<()> {
@@ -189,4 +333,19 @@ fn start_daemon() -> eyre::Result<()> {
     println!("started dora daemon");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_schema_mismatch_message() {
+        assert!(error_indicates_redb_schema_mismatch(
+            "redb schema version mismatch: database at `/tmp/x` has v2, but this binary expects v3"
+        ));
+        assert!(!error_indicates_redb_schema_mismatch(
+            "timed out waiting for coordinator to start"
+        ));
+    }
 }

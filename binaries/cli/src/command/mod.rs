@@ -269,6 +269,8 @@ mod tests {
     #[test]
     fn parse_up() {
         parse_ok(&["dora", "up"]);
+        parse_ok(&["dora", "up", "--recreate-store"]);
+        parse_ok(&["dora", "up", "--auth", "--recreate-store"]);
     }
 
     #[test]
